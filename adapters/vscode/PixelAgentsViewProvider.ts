@@ -1,0 +1,802 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+
+import type { StateAdapter } from '../../core/src/adapter.js';
+import { AgentRuntime } from '../../server/src/agentRuntime.js';
+import { AgentStateStore } from '../../server/src/agentStateStore.js';
+import type { LoadedAssets, LoadedCharacterSprites } from '../../server/src/assetLoader.js';
+import {
+  loadCharacterSprites,
+  loadDefaultLayout,
+  loadExternalCharacterSprites,
+  loadFloorTiles,
+  loadFurnitureAssets,
+  loadWallTiles,
+  mergeCharacterSprites,
+  mergeLoadedAssets,
+  sendAssetsToWebview,
+  sendCharacterSpritesToWebview,
+  sendFloorTilesToWebview,
+  sendWallTilesToWebview,
+} from '../../server/src/assetLoader.js';
+import { readConfig, writeConfig } from '../../server/src/configPersistence.js';
+import { setTerminalAdapter } from '../../server/src/fileWatcher.js';
+import type { LayoutWatcher } from '../../server/src/layoutPersistence.js';
+import {
+  readLayoutFromFile,
+  watchLayoutFile,
+  writeLayoutToFile,
+} from '../../server/src/layoutPersistence.js';
+import { copilotProvider } from '../../server/src/providers/index.js';
+import { PixelAgentsServer } from '../../server/src/server.js';
+import {
+  launchCopilotAgent,
+  restoreAgents,
+  sendCurrentAgentStatuses,
+  sendExistingAgents,
+  sendLayout,
+} from './agentManager.js';
+import {
+  CONFIG_KEY_AUTO_SPAWN_AGENT,
+  GLOBAL_KEY_ALWAYS_SHOW_LABELS,
+  GLOBAL_KEY_HOOKS_ENABLED,
+  GLOBAL_KEY_HOOKS_INFO_SHOWN,
+  GLOBAL_KEY_LAST_SEEN_VERSION,
+  GLOBAL_KEY_SOUND_ENABLED,
+  GLOBAL_KEY_WATCH_ALL_SESSIONS,
+  LAYOUT_REVISION_KEY,
+} from './constants.js';
+import { CopilotBridge } from './copilotBridge.js';
+import { RhFolderWatcher } from './rhFolderWatcher.js';
+import { VscodeTerminalAdapter } from './vscodeTerminalAdapter.js';
+
+export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
+  store = new AgentStateStore();
+  webviewView: vscode.WebviewView | undefined;
+
+  // Shared agent lifecycle core (timer Maps, scanners, hook handler, dismissal tracker)
+  private runtime: AgentRuntime;
+
+  // Global session scanning dismissal tracking
+  private globalDismissedFiles = new Set<string>();
+
+  // Bundled default layout (loaded from assets/default-layout.json)
+  defaultLayout: Record<string, unknown> | null = null;
+
+  // Root path of bundled assets (set once on first load)
+  private assetsRoot: string | null = null;
+
+  // Cross-window layout sync
+  layoutWatcher: LayoutWatcher | null = null;
+
+  // Pixel Agents Server (hook event reception)
+  private pixelAgentsServer: PixelAgentsServer | null = null;
+  private adapter: StateAdapter;
+
+  // Auto-spawn guard: ensures the startup spawn fires at most once per VS Code
+  // session, even though webviewReady fires on every panel focus.
+  private autoSpawnAttempted = false;
+
+  // Copilot Bridge: wires Chat Participants to Pixel Agents characters
+  private copilotBridge: CopilotBridge;
+
+  // RH Folder Watcher: monitors inbox for new documents
+  private rhFolderWatcher: RhFolderWatcher;
+
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    adapter: StateAdapter,
+  ) {
+    this.adapter = adapter;
+    this.store.setAdapter(this.adapter);
+    this.store.on('agentAdded', (id, agent) => {
+      // Look up the character palette from the agent definition
+      let characterPalette: number | undefined;
+      if (agent.agentName) {
+        const def = copilotProvider
+          .getAgentDefinitions()
+          .find((d) => d.name === agent.agentName);
+        characterPalette = def?.characterPalette;
+      }
+      this.webview?.postMessage({
+        type: 'agentCreated',
+        id,
+        palette: characterPalette,
+        folderName: agent.folderName,
+        isExternal: agent.isExternal || undefined,
+        isTeammate: agent.leadAgentId !== undefined || undefined,
+        teammateName: agent.agentName,
+        parentAgentId: agent.leadAgentId,
+        teamName: agent.teamName,
+        hooksOnly: agent.hooksOnly || undefined,
+      });
+    });
+    this.store.on('agentRemoved', (id) => {
+      this.webview?.postMessage({ type: 'agentClosed', id });
+    });
+    this.store.on('broadcast', (message) => {
+      this.webview?.postMessage(message);
+    });
+
+    setTerminalAdapter(new VscodeTerminalAdapter());
+
+    // Create shared runtime (owns timer Maps, scanners, hook handler, dismissal tracker)
+    // For Copilot Chat Participants, we initialize with a noop hooks provider since
+    // all agent tracking comes from Chat Participant events (Phase 2+).
+    this.runtime = new AgentRuntime(this.store, this.createNoopHookProvider());
+
+    // Initialize Copilot Bridge (registers Chat Participants for RH agents)
+    this.copilotBridge = new CopilotBridge(
+      this.context,
+      this.store,
+      this.store.nextAgentId,
+      this.runtime.activeAgentId,
+      () => this.store.persist(),
+    );
+
+    // Initialize RH Folder Watcher (monitors inbox for new documents)
+    this.rhFolderWatcher = new RhFolderWatcher();
+
+    this.initServer();
+    this.initCopilotIntegration();
+  }
+
+  /** Initialize Copilot integration: bridge + folder watcher + auto-create agents */
+  private initCopilotIntegration(): void {
+    // Wire webview sender to the bridge (so tool events animate characters)
+    this.copilotBridge.setWebviewSender((msg) => this.webview?.postMessage(msg));
+
+    // Wire folder watcher to notify LIA agent about new documents
+    this.rhFolderWatcher.setOnNewDocument((_filePath, fileName) => {
+      const liaAgent = this.findAgentByName('LIA');
+      if (liaAgent) {
+        this.webview?.postMessage({
+          type: 'agentToolStart',
+          id: liaAgent.id,
+          toolId: `inbox-${Date.now()}`,
+          status: `Nuevo documento detectado: ${fileName}`,
+          toolName: 'folder-watch',
+        });
+      }
+    });
+
+    // Register Chat Participants
+    this.copilotBridge.initialize();
+
+    // Start monitoring the inbox
+    this.rhFolderWatcher.initialize();
+
+    // Auto-create all 5 RH agents so they appear immediately in the webview
+    this.ensureRHAgents();
+  }
+
+  /** Ensure all 5 RH agents exist in the store (create missing ones) */
+  private ensureRHAgents(): void {
+    const definitions = copilotProvider.getAgentDefinitions();
+    for (const def of definitions) {
+      const existing = this.findAgentByName(def.name);
+      if (existing) continue;
+
+      const prevIds = new Set(this.store.keys());
+      launchCopilotAgent(
+        this.store.nextAgentId,
+        this.store,
+        this.runtime.activeAgentId,
+        () => this.store.persist(),
+        def.id,
+      );
+      // Register newly created agent with hook handler
+      for (const [id, agent] of this.store) {
+        if (!prevIds.has(id)) {
+          this.runtime.registerAgent(agent.sessionId, id);
+        }
+      }
+    }
+  }
+
+  /** Find an agent by its agentName */
+  private findAgentByName(name: string) {
+    for (const [, agent] of this.store) {
+      if (agent.agentName === name) return agent;
+    }
+    return undefined;
+  }
+
+  /** Creates a noop HookProvider so AgentRuntime works without Claude.
+   *  All hook-specific tracking is skipped since Copilot uses Chat Participants. */
+  private createNoopHookProvider(): import('../../core/src/provider.js').HookProvider {
+    return {
+      kind: 'hook',
+      id: 'noop',
+      displayName: 'Noop Provider',
+      protocolVersion: 1,
+      normalizeHookEvent: () => null,
+      installHooks: async () => {},
+      uninstallHooks: async () => {},
+      areHooksInstalled: async () => false,
+      formatToolStatus: (_toolName: string) => '',
+      permissionExemptTools: new Set(),
+      subagentToolNames: new Set(),
+      readingTools: new Set(),
+      terminalNamePrefix: undefined,
+      getSessionDirs: () => [],
+      getAllSessionRoots: () => [],
+      sessionFilePattern: undefined,
+    };
+  }
+
+  private get extensionUri(): vscode.Uri {
+    return this.context.extensionUri;
+  }
+
+  private get webview(): vscode.Webview | undefined {
+    return this.webviewView?.webview;
+  }
+
+  private initServer(): void {
+    this.pixelAgentsServer = new PixelAgentsServer();
+    this.pixelAgentsServer.onHookEvent((providerId, event) => {
+      this.runtime.handleHookEvent(providerId, event);
+    });
+
+    // In Copilot mode, hooks are not installed. Agent tracking comes from
+    // Chat Participant events (Phase 2+). The server is still started for
+    // WebSocket transport and health monitoring.
+    this.pixelAgentsServer
+      .start({ store: this.store, embedded: true })
+      .then((config) => {
+        this.runtime.hooksEnabled.current = false;
+        console.log(`[Pixel Agents] Server: ready on port ${config.port} (Copilot mode)`);
+      })
+      .catch((e) => {
+        console.error(`[Pixel Agents] Failed to start server: ${e}`);
+      });
+  }
+
+  resolveWebviewView(webviewView: vscode.WebviewView) {
+    this.webviewView = webviewView;
+    webviewView.webview.options = { enableScripts: true };
+    webviewView.webview.html = getWebviewContent(webviewView.webview, this.extensionUri);
+
+    webviewView.webview.onDidReceiveMessage(async (message) => {
+      if (message.type === 'launchAgent') {
+        const prevAgentIds = new Set(this.store.keys());
+        const agentTypeId = message.agentTypeId as string | undefined;
+        await launchCopilotAgent(
+          this.store.nextAgentId,
+          this.store,
+          this.runtime.activeAgentId,
+          () => this.store.persist(),
+          agentTypeId,
+        );
+        // Register newly created agent with hook handler (for session management)
+        for (const [id, agent] of this.store) {
+          if (!prevAgentIds.has(id)) {
+            this.runtime.registerAgent(agent.sessionId, id);
+          }
+        }
+      } else if (message.type === 'focusAgent') {
+        const agent = this.store.get(message.id);
+        if (agent) {
+          if (agent.terminalRef) {
+            agent.terminalRef.show();
+          } else if (agent.leadAgentId !== undefined) {
+            // Teammate (tmux): focus the lead's terminal instead
+            const lead = this.store.get(agent.leadAgentId);
+            if (lead?.terminalRef) {
+              lead.terminalRef.show();
+            }
+          } else if (agent.agentName) {
+            // Copilot Chat Participant — open Copilot Chat
+            const participantId = agent.agentName.toLowerCase();
+            vscode.commands.executeCommand('workbench.action.chat.open');
+            vscode.window.showInformationMessage(
+              `Habla con @${participantId} en el Chat de Copilot.`,
+            );
+          }
+        }
+      } else if (message.type === 'closeAgent') {
+        const agent = this.store.get(message.id);
+        if (agent) {
+          if (agent.terminalRef) {
+            agent.terminalRef.dispose();
+          } else {
+            // External agent -- remove from tracking and dismiss the file
+            // so the external scanner doesn't re-adopt it
+            this.runtime.dismissalTracker.dismiss(agent.jsonlFile);
+            this.runtime.removeAgent(message.id);
+          }
+        }
+      } else if (message.type === 'saveAgentSeats') {
+        // Store seat assignments in a separate key (never touched by persistAgents)
+        console.log(`[Pixel Agents] State: saveAgentSeats:`, JSON.stringify(message.seats));
+        this.adapter.saveSeats(message.seats);
+      } else if (message.type === 'saveLayout') {
+        this.layoutWatcher?.markOwnWrite();
+        writeLayoutToFile(message.layout as Record<string, unknown>);
+      } else if (message.type === 'setSoundEnabled') {
+        this.adapter.setSetting(GLOBAL_KEY_SOUND_ENABLED, message.enabled);
+      } else if (message.type === 'setLastSeenVersion') {
+        this.adapter.setSetting(GLOBAL_KEY_LAST_SEEN_VERSION, message.version as string);
+      } else if (message.type === 'setAlwaysShowLabels') {
+        this.adapter.setSetting(GLOBAL_KEY_ALWAYS_SHOW_LABELS, message.enabled);
+      } else if (message.type === 'setHooksEnabled') {
+        // In Copilot mode, hooks are not used. Agent tracking comes from
+        // Chat Participant events. The setting is persisted but ignored.
+        this.adapter.setSetting(GLOBAL_KEY_HOOKS_ENABLED, false);
+        this.runtime.hooksEnabled.current = false;
+        console.log('[Pixel Agents] Hooks not applicable in Copilot mode');
+      } else if (message.type === 'setHooksInfoShown') {
+        this.adapter.setSetting(GLOBAL_KEY_HOOKS_INFO_SHOWN, true);
+      } else if (message.type === 'setWatchAllSessions') {
+        const enabled = message.enabled as boolean;
+        this.adapter.setSetting(GLOBAL_KEY_WATCH_ALL_SESSIONS, enabled);
+        this.runtime.watchAllSessions.current = enabled;
+        if (enabled) {
+          // Clear only toggle-specific dismissals so global agents can be re-adopted
+          for (const file of this.globalDismissedFiles) {
+            this.runtime.dismissalTracker.clearDismissal(file);
+          }
+          this.globalDismissedFiles.clear();
+        } else {
+          // Not applicable in Copilot mode — no external JSONL agents to remove
+        }
+      } else if (message.type === 'webviewReady') {
+        // Provider capabilities: tool taxonomy for webview animation + subagent rendering.
+        // Sent once before restoreAgents so characters render with correct animations
+        // from the first frame.
+        this.webview?.postMessage({
+          type: 'providerCapabilities',
+          readingTools: [...copilotProvider.readingTools],
+          subagentToolNames: [...copilotProvider.subagentToolNames],
+        });
+        restoreAgents(
+          this.adapter,
+          this.store.nextAgentId,
+          this.store,
+          this.runtime.activeAgentId,
+        );
+        // Register all restored agents with hook handler
+        for (const agent of this.store.values()) {
+          this.runtime.registerAgent(agent.sessionId, agent.id);
+        }
+
+        // Auto-spawn: launch one agent on first webviewReady if the setting is
+        // enabled and no agents are currently running.
+        if (
+          !this.autoSpawnAttempted &&
+          vscode.workspace.getConfiguration().get<boolean>(CONFIG_KEY_AUTO_SPAWN_AGENT, false) &&
+          this.store.size === 0
+        ) {
+          this.autoSpawnAttempted = true;
+          console.log('[Pixel Agents] Auto-spawning LIA agent on startup');
+          const prevAgentIds = new Set(this.store.keys());
+          await launchCopilotAgent(
+            this.store.nextAgentId,
+            this.store,
+            this.runtime.activeAgentId,
+            () => this.store.persist(),
+            'LIA',
+          );
+          for (const [id, agent] of this.store) {
+            if (!prevAgentIds.has(id)) {
+              this.runtime.registerAgent(agent.sessionId, id);
+            }
+          }
+        } else {
+          // Mark as attempted even when skipping, so subsequent panel focuses
+          // (which retrigger webviewReady) never auto-spawn unexpectedly.
+          this.autoSpawnAttempted = true;
+        }
+
+        // Send persisted settings to webview
+        const soundEnabled = this.adapter.getSetting<boolean>(GLOBAL_KEY_SOUND_ENABLED, true);
+        const lastSeenVersion = this.adapter.getSetting<string>(GLOBAL_KEY_LAST_SEEN_VERSION, '');
+        const extensionVersion =
+          (this.context.extension.packageJSON as { version?: string }).version ?? '';
+        const watchAllSessions = this.adapter.getSetting<boolean>(
+          GLOBAL_KEY_WATCH_ALL_SESSIONS,
+          false,
+        );
+        const alwaysShowLabels = this.adapter.getSetting<boolean>(
+          GLOBAL_KEY_ALWAYS_SHOW_LABELS,
+          false,
+        );
+        this.runtime.watchAllSessions.current = watchAllSessions;
+        const config = readConfig();
+        this.webview?.postMessage({
+          type: 'settingsLoaded',
+          soundEnabled,
+          lastSeenVersion,
+          extensionVersion,
+          watchAllSessions,
+          alwaysShowLabels,
+          hooksEnabled: false,
+          hooksInfoShown: false,
+          externalAssetDirectories: config.externalAssetDirectories,
+        });
+
+        // Send workspace folders to webview (only when multi-root)
+        const wsFolders = vscode.workspace.workspaceFolders;
+        if (wsFolders && wsFolders.length > 1) {
+          this.webview?.postMessage({
+            type: 'workspaceFolders',
+            folders: wsFolders.map((f) => ({ name: f.name, path: f.uri.fsPath })),
+          });
+        }
+
+        // In Copilot mode, there are no JSONL files or project scans.
+        // Chat Participant events drive agent lifecycle instead.
+        const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        console.log(`[Pixel Agents] Debug: Platform: ${process.platform}, arch: ${process.arch}`);
+        console.log('[Extension] workspaceRoot:', workspaceRoot);
+
+        // Load furniture assets BEFORE sending layout
+        (async () => {
+          try {
+            console.log('[Extension] Loading furniture assets...');
+            const extensionPath = this.extensionUri.fsPath;
+            console.log('[Extension] extensionPath:', extensionPath);
+
+            // Check bundled location first: extensionPath/dist/assets/
+            const bundledAssetsDir = path.join(extensionPath, 'dist', 'assets');
+            let assetsRoot: string | null = null;
+            if (fs.existsSync(bundledAssetsDir)) {
+              console.log('[Extension] Found bundled assets at dist/');
+              assetsRoot = path.join(extensionPath, 'dist');
+            } else if (workspaceRoot) {
+              // Fall back to workspace root (development or external assets)
+              console.log('[Extension] Trying workspace for assets...');
+              assetsRoot = workspaceRoot;
+            }
+
+            if (!assetsRoot) {
+              console.log('[Extension] ⚠️  No assets directory found');
+              if (this.webview) {
+                sendLayout(this.webview, this.defaultLayout);
+                // Send agent statuses AFTER layoutLoaded so characters exist when messages arrive
+                sendCurrentAgentStatuses(this.store, this.webview);
+                this.startLayoutWatcher();
+              }
+              return;
+            }
+
+            console.log('[Extension] Using assetsRoot:', assetsRoot);
+            this.assetsRoot = assetsRoot;
+
+            // Load bundled default layout
+            this.defaultLayout = loadDefaultLayout(assetsRoot);
+
+            // Load character sprites (bundled + external)
+            const charSprites = await this.loadAllCharacterSprites();
+            if (charSprites && this.webview) {
+              console.log(
+                `[Extension] ${charSprites.characters.length} character sprites loaded, sending to webview`,
+              );
+              sendCharacterSpritesToWebview(this.webview, charSprites);
+            }
+
+            // Load floor tiles
+            const floorTiles = await loadFloorTiles(assetsRoot);
+            if (floorTiles && this.webview) {
+              console.log('[Extension] Floor tiles loaded, sending to webview');
+              sendFloorTilesToWebview(this.webview, floorTiles);
+            }
+
+            // Load wall tiles
+            const wallTiles = await loadWallTiles(assetsRoot);
+            if (wallTiles && this.webview) {
+              console.log('[Extension] Wall tiles loaded, sending to webview');
+              sendWallTilesToWebview(this.webview, wallTiles);
+            }
+
+            const assets = await this.loadAllFurnitureAssets();
+            if (assets && this.webview) {
+              console.log('[Extension] ✅ Assets loaded, sending to webview');
+              sendAssetsToWebview(this.webview, assets);
+            }
+          } catch (err) {
+            console.error('[Extension] ❌ Error loading assets:', err);
+          }
+          // Always send saved layout (or null for default)
+          if (this.webview) {
+            console.log('[Extension] Sending saved layout');
+            sendLayout(this.webview, this.defaultLayout);
+            // Send agent statuses AFTER layoutLoaded so characters exist when messages arrive
+            sendCurrentAgentStatuses(this.store, this.webview);
+            this.startLayoutWatcher();
+          }
+        })();
+        sendExistingAgents(this.store, this.adapter, this.webview);
+      } else if (message.type === 'requestDiagnostics') {
+        // Send connection diagnostics for all agents to the Debug View
+        const diagnostics: Array<Record<string, unknown>> = [];
+        for (const [, agent] of this.store) {
+          let jsonlExists = false;
+          let fileSize = 0;
+          try {
+            const stat = fs.statSync(agent.jsonlFile);
+            jsonlExists = true;
+            fileSize = stat.size;
+          } catch {
+            /* file doesn't exist */
+          }
+          diagnostics.push({
+            id: agent.id,
+            projectDir: agent.projectDir,
+            projectDirExists: fs.existsSync(agent.projectDir),
+            jsonlFile: agent.jsonlFile,
+            jsonlExists,
+            fileSize,
+            fileOffset: agent.fileOffset,
+            lastDataAt: agent.lastDataAt,
+            linesProcessed: agent.linesProcessed,
+          });
+        }
+        this.webview?.postMessage({ type: 'agentDiagnostics', agents: diagnostics });
+      } else if (message.type === 'openSessionsFolder') {
+        // In Copilot mode, there are no session transcripts
+        const workspacePath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (workspacePath && fs.existsSync(workspacePath)) {
+          vscode.env.openExternal(vscode.Uri.file(workspacePath));
+        }
+      } else if (message.type === 'exportLayout') {
+        const layout = readLayoutFromFile();
+        if (!layout) {
+          vscode.window.showWarningMessage('Pixel Agents: No saved layout to export.');
+          return;
+        }
+        const uri = await vscode.window.showSaveDialog({
+          filters: { 'JSON Files': ['json'] },
+          defaultUri: vscode.Uri.file(path.join(os.homedir(), 'pixel-agents-layout.json')),
+        });
+        if (uri) {
+          fs.writeFileSync(uri.fsPath, JSON.stringify(layout, null, 2), 'utf-8');
+          vscode.window.showInformationMessage('Pixel Agents: Layout exported successfully.');
+        }
+      } else if (message.type === 'addExternalAssetDirectory') {
+        const uris = await vscode.window.showOpenDialog({
+          canSelectFolders: true,
+          canSelectFiles: false,
+          canSelectMany: false,
+          openLabel: 'Select Asset Directory',
+        });
+        if (!uris || uris.length === 0) return;
+        const newPath = uris[0].fsPath;
+        const cfg = readConfig();
+        if (!cfg.externalAssetDirectories.includes(newPath)) {
+          cfg.externalAssetDirectories.push(newPath);
+          writeConfig(cfg);
+        }
+        await this.reloadAndSendCharacters();
+        await this.reloadAndSendFurniture();
+        this.webview?.postMessage({
+          type: 'externalAssetDirectoriesUpdated',
+          dirs: cfg.externalAssetDirectories,
+        });
+      } else if (message.type === 'removeExternalAssetDirectory') {
+        const cfg = readConfig();
+        cfg.externalAssetDirectories = cfg.externalAssetDirectories.filter(
+          (d) => d !== (message.path as string),
+        );
+        writeConfig(cfg);
+        await this.reloadAndSendCharacters();
+        await this.reloadAndSendFurniture();
+        this.webview?.postMessage({
+          type: 'externalAssetDirectoriesUpdated',
+          dirs: cfg.externalAssetDirectories,
+        });
+      } else if (message.type === 'importLayout') {
+        const uris = await vscode.window.showOpenDialog({
+          filters: { 'JSON Files': ['json'] },
+          canSelectMany: false,
+        });
+        if (!uris || uris.length === 0) return;
+        try {
+          const raw = fs.readFileSync(uris[0].fsPath, 'utf-8');
+          const imported = JSON.parse(raw) as Record<string, unknown>;
+          if (imported.version !== 1 || !Array.isArray(imported.tiles)) {
+            vscode.window.showErrorMessage('Pixel Agents: Invalid layout file.');
+            return;
+          }
+          this.layoutWatcher?.markOwnWrite();
+          writeLayoutToFile(imported);
+          this.webview?.postMessage({ type: 'layoutLoaded', layout: imported });
+          vscode.window.showInformationMessage('Pixel Agents: Layout imported successfully.');
+        } catch {
+          vscode.window.showErrorMessage('Pixel Agents: Failed to read or parse layout file.');
+        }
+      } else if (message.type === 'sendMessage') {
+        const agentId = message.agentId as number;
+        const text = message.text as string;
+        console.log(`[PixelAgents] sendMessage received: agentId=${agentId}, text="${text}"`);
+        const attachments = message.attachments as
+          | import('../../core/src/messages.js').ChatAttachment[]
+          | undefined;
+        const agent = this.store.get(agentId);
+        if (!agent) {
+          console.log(`[PixelAgents] Agent ${agentId} not found in store`);
+          this.webview?.postMessage({
+            type: 'messageResponse',
+            agentId,
+            text: 'Agente no encontrado.',
+            done: true,
+          });
+          return;
+        }
+        console.log(`[PixelAgents] Agent found: ${agent.agentName}, routing to handleWebviewChatMessage`);
+        // Route message to Copilot/M365 backend
+        try {
+          await this.copilotBridge.handleWebviewChatMessage(
+            agentId,
+            text,
+            (response) => this.webview?.postMessage(response),
+            attachments,
+          );
+          console.log(`[PixelAgents] handleWebviewChatMessage completed for agent ${agentId}`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[PixelAgents] Error in handleWebviewChatMessage: ${msg}`);
+          this.webview?.postMessage({
+            type: 'messageResponse',
+            agentId,
+            text: `Error interno al procesar el mensaje: ${msg}`,
+            done: true,
+          });
+        }
+      }
+    });
+
+    vscode.window.onDidChangeActiveTerminal((terminal) => {
+      this.runtime.activeAgentId.current = null;
+      if (!terminal) return;
+      for (const [id, agent] of this.store) {
+        if (agent.terminalRef && agent.terminalRef === terminal) {
+          this.runtime.activeAgentId.current = id;
+          webviewView.webview.postMessage({ type: 'agentSelected', id });
+          break;
+        }
+      }
+    });
+
+    vscode.window.onDidCloseTerminal((closed) => {
+      for (const [id, agent] of this.store) {
+        if (agent.terminalRef && agent.terminalRef === closed) {
+          if (this.runtime.activeAgentId.current === id) {
+            this.runtime.activeAgentId.current = null;
+          }
+          // If this is a team lead, remove its teammates
+          if (agent.isTeamLead) {
+            this.runtime.removeTeammates(id);
+          }
+          // Dismiss JSONL so external scanner doesn't re-adopt it
+          this.runtime.dismissalTracker.dismiss(agent.jsonlFile);
+          this.runtime.unregisterAgent(agent.sessionId);
+          this.runtime.removeAgent(id);
+        }
+      }
+    });
+  }
+
+  /** Export current saved layout as a versioned default-layout-{N}.json (dev utility) */
+  exportDefaultLayout(): void {
+    const layout = readLayoutFromFile();
+    if (!layout) {
+      vscode.window.showWarningMessage('Pixel Agents: No saved layout found.');
+      return;
+    }
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!workspaceRoot) {
+      vscode.window.showErrorMessage('Pixel Agents: No workspace folder found.');
+      return;
+    }
+    const assetsDir = path.join(workspaceRoot, 'webview-ui', 'public', 'assets');
+
+    // Find the next revision number
+    let maxRevision = 0;
+    if (fs.existsSync(assetsDir)) {
+      for (const file of fs.readdirSync(assetsDir)) {
+        const match = /^default-layout-(\d+)\.json$/.exec(file);
+        if (match) {
+          maxRevision = Math.max(maxRevision, parseInt(match[1], 10));
+        }
+      }
+    }
+    const nextRevision = maxRevision + 1;
+    layout[LAYOUT_REVISION_KEY] = nextRevision;
+
+    const targetPath = path.join(assetsDir, `default-layout-${nextRevision}.json`);
+    const json = JSON.stringify(layout, null, 2);
+    fs.writeFileSync(targetPath, json, 'utf-8');
+    vscode.window.showInformationMessage(
+      `Pixel Agents: Default layout exported as revision ${nextRevision} to ${targetPath}`,
+    );
+  }
+
+  private async loadAllFurnitureAssets(): Promise<LoadedAssets | null> {
+    if (!this.assetsRoot) return null;
+    let assets = await loadFurnitureAssets(this.assetsRoot);
+    const config = readConfig();
+    for (const extraDir of config.externalAssetDirectories) {
+      console.log('[Extension] Loading external assets from:', extraDir);
+      const extra = await loadFurnitureAssets(extraDir);
+      if (extra) {
+        assets = assets ? mergeLoadedAssets(assets, extra) : extra;
+      }
+    }
+    return assets;
+  }
+
+  private async loadAllCharacterSprites(): Promise<LoadedCharacterSprites | null> {
+    if (!this.assetsRoot) return null;
+    let chars = await loadCharacterSprites(this.assetsRoot);
+    const config = readConfig();
+    for (const extraDir of config.externalAssetDirectories) {
+      console.log('[Extension] Loading external character sprites from:', extraDir);
+      const extra = await loadExternalCharacterSprites(extraDir);
+      if (extra) {
+        chars = chars ? mergeCharacterSprites(chars, extra) : extra;
+      }
+    }
+    return chars;
+  }
+
+  private async reloadAndSendFurniture(): Promise<void> {
+    if (!this.assetsRoot || !this.webview) return;
+    try {
+      const assets = await this.loadAllFurnitureAssets();
+      if (assets) {
+        sendAssetsToWebview(this.webview, assets);
+      }
+    } catch (err) {
+      console.error('[Extension] Error reloading furniture assets:', err);
+    }
+  }
+
+  private async reloadAndSendCharacters(): Promise<void> {
+    if (!this.assetsRoot || !this.webview) return;
+    try {
+      const chars = await this.loadAllCharacterSprites();
+      if (chars) {
+        sendCharacterSpritesToWebview(this.webview, chars);
+      }
+    } catch (err) {
+      console.error('[Extension] Error reloading character sprites:', err);
+    }
+  }
+
+  private startLayoutWatcher(): void {
+    if (this.layoutWatcher) return;
+    this.layoutWatcher = watchLayoutFile((layout) => {
+      console.log('[Pixel Agents] External layout change — pushing to webview');
+      this.webview?.postMessage({ type: 'layoutLoaded', layout });
+    });
+  }
+
+  dispose() {
+    this.pixelAgentsServer?.stop();
+    this.pixelAgentsServer = null;
+    this.runtime.dispose();
+    this.layoutWatcher?.dispose();
+    this.layoutWatcher = null;
+    this.rhFolderWatcher.dispose();
+    this.store.dispose();
+  }
+}
+
+function getWebviewContent(webview: vscode.Webview, extensionUri: vscode.Uri): string {
+  const distPath = vscode.Uri.joinPath(extensionUri, 'dist', 'webview');
+  const indexPath = vscode.Uri.joinPath(distPath, 'index.html').fsPath;
+
+  let html = fs.readFileSync(indexPath, 'utf-8');
+
+  html = html.replace(/(href|src)="\.\/([^"]+)"/g, (_match, attr, filePath) => {
+    const fileUri = vscode.Uri.joinPath(distPath, filePath);
+    const webviewUri = webview.asWebviewUri(fileUri);
+    return `${attr}="${webviewUri}"`;
+  });
+
+  return html;
+}
